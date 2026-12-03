@@ -4,6 +4,8 @@ import { mailbox, outlookOrigins, safeOrigin } from "./browser.js";
 import { formatBody, type BodyPart } from "./format.js";
 import { MailError, SessionLostError, errorInfo, waitForSurface, type Outlook } from "./outlook.js";
 import { isMicrosoftLogin } from "./reauth.js";
+import { calendarViewRequest, decodeId, eventFrom, eventIdPattern, eventItems, eventProperties, getItemsRequest,
+  isServiceFormatError, parseCalendarView, type EventListing } from "./owa-api.js";
 
 const signInHelp = "Run npm run login on the server host to sign in again.";
 const idTtlMs = 30 * 60_000;
@@ -119,6 +121,18 @@ function assertRange(start: string, end: string) {
   if (end < start) throw new MailError("INVALID_RANGE", "end is before start.");
   const span = Math.round((Date.parse(end + "T00:00:00Z") - Date.parse(start + "T00:00:00Z")) / 86_400_000);
   if (span > maxSpanDays) throw new MailError("INVALID_RANGE", "Calendar ranges are limited to 14 days.");
+}
+
+function addDay(date: string) {
+  const next = new Date(date + "T00:00:00Z");
+  next.setUTCDate(next.getUTCDate() + 1);
+  return next.toISOString().slice(0, 10);
+}
+
+/** Today's date on this host, which shares the user's time zone. */
+function today() {
+  const now = new Date();
+  return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
 }
 
 function eachDate(start: string, end: string) {
@@ -481,6 +495,37 @@ export class Calendar {
       if (!query || query.length > 300) throw new MailError("INVALID_RANGE", "query must be 1 to 300 characters.");
     }
     if (input.start) assertRange(input.start, input.end ?? input.start);
+    if (this.outlook.mailboxEnabled) {
+      try {
+        return await this.searchMailbox(input.start ?? today(), input.end ?? input.start ?? today(), query, limit, signal);
+      } catch (error) {
+        if (!isServiceFormatError(error)) throw error;
+        console.error("outlook-mcp: mailbox service: " + (error as Error).message + " Reading the rendered calendar instead.");
+      }
+    }
+    return this.searchRendered(input, query, limit, signal);
+  }
+
+  /** All events overlapping the range in one GetCalendarView call; times are in the mailbox's time zone. */
+  private searchMailbox(start: string, end: string, query: string | undefined, limit: number, signal?: AbortSignal) {
+    assertRange(start, end);
+    return this.outlook.useMailbox(async mailbox => {
+      await this.outlook.ensureTimeZone(signal);
+      const after = addDay(end);
+      const needle = query?.toLowerCase();
+      const wall = (value: string) => value.slice(0, 19);
+      const matches = parseCalendarView(await mailbox.service("GetCalendarView", calendarViewRequest(start, after), signal))
+        // The service also returns events that only touch the range edges.
+        .filter(event => wall(event.end) > start + "T00:00:00" && wall(event.start) < after + "T00:00:00")
+        .filter(event => !needle || event.title.toLowerCase().includes(needle) || (event.location ?? "").toLowerCase().includes(needle))
+        .sort((a, b) => wall(a.start).localeCompare(wall(b.start)) || a.title.localeCompare(b.title));
+      const events: EventListing[] = matches.slice(0, limit);
+      return { events, scope: "rendered_day_view" as const, start, end, query: query ?? null,
+        scanned_start: start, scanned_end: end, stopped_early: false, truncated: matches.length > limit };
+    });
+  }
+
+  private searchRendered(input: CalendarSearch, query: string | undefined, limit: number, signal?: AbortSignal) {
     return this.outlook.useBrowser(async context => {
       const page = await this.pageFor(context);
       const start = input.start ?? await this.openDay(page);
@@ -516,12 +561,57 @@ export class Calendar {
    * box plus Save), Escape and Discard run and the read fails closed — Save is not clicked.
    */
   async read(id: string, signal?: AbortSignal): Promise<EventDetails> {
+    const itemId = decodeId(id, eventIdPattern);
+    if (itemId) {
+      const [result] = await this.readMailbox([{ event_id: id, itemId }], signal);
+      if (result.error) throw result.error;
+      return result.data!;
+    }
     const ref = this.reference(id);
     return this.outlook.useBrowser(context => this.readInContext(context, ref, id), signal);
   }
 
   readEvents(ids: string[], signal?: AbortSignal) {
     if (!ids.length || ids.length > 10) throw new MailError("INVALID_RANGE", "Pass 1 to 10 event IDs.");
+    const direct = ids.flatMap((event_id, index) => {
+      const itemId = decodeId(event_id, eventIdPattern);
+      return itemId ? [{ event_id, index, itemId }] : [];
+    });
+    if (!direct.length) return this.readEventsRendered(ids, signal);
+    return this.readEventsMixed(ids, direct, signal);
+  }
+
+  /** Reads events by mailbox-service ID in one GetItem call. Per-item errors are returned, not thrown. */
+  private async readMailbox(items: { event_id: string; itemId: string }[], signal?: AbortSignal) {
+    return this.outlook.useMailbox(async mailbox => {
+      await this.outlook.ensureTimeZone(signal);
+      const answers = eventItems(await mailbox.service("GetItem", getItemsRequest(items.map(item => item.itemId), eventProperties, "Text"), signal));
+      return items.map((item, position) => {
+        const answer = answers[position];
+        if (!answer?.item) return { event_id: item.event_id, error: answer?.error ?? new MailError("UNKNOWN_EVENT", "That event no longer exists.") };
+        return { event_id: item.event_id, data: eventFrom(answer.item, item.event_id) as EventDetails };
+      });
+    });
+  }
+
+  private async readEventsMixed(ids: string[], direct: { event_id: string; index: number; itemId: string }[], signal?: AbortSignal) {
+    type Result = { event_id: string; data?: EventDetails; error?: ReturnType<typeof errorInfo> };
+    const rest = ids.filter((_, index) => !direct.some(item => item.index === index));
+    const [answers, rendered] = await Promise.all([
+      this.readMailbox(direct, signal),
+      rest.length ? this.readEventsRendered(rest, signal) : Promise.resolve({ results: [] as Result[] }),
+    ]);
+    const results: Result[] = new Array(ids.length);
+    direct.forEach((item, position) => {
+      const answer = answers[position];
+      results[item.index] = answer.data ? { event_id: item.event_id, data: answer.data } : { event_id: item.event_id, error: errorInfo(answer.error) };
+    });
+    let next = 0;
+    for (let index = 0; index < ids.length; index++) if (!results[index]) results[index] = rendered.results[next++];
+    return { results };
+  }
+
+  private readEventsRendered(ids: string[], signal?: AbortSignal) {
     return this.outlook.useBrowser(async context => {
       const pending = ids.map((event_id, index) => ({ event_id, index, date: this.refs.get(event_id)?.date ?? "" }));
       pending.sort((a, b) => a.date.localeCompare(b.date));

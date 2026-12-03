@@ -23,8 +23,6 @@ case "$node" in
     [ -x "$stable" ] && node=$stable ;;
 esac
 
-[ -f "$project/.env" ] || { echo "Create $project/.env with MCP_TOKEN first (see README)." >&2; exit 1; }
-grep -q '^MCP_TOKEN=.\{32,\}' "$project/.env" || { echo "$project/.env needs an MCP_TOKEN of at least 32 characters." >&2; exit 1; }
 [ -f "$project/dist/server.js" ] || { echo "Run npm run build first." >&2; exit 1; }
 
 if pgrep -f "^[^ ]*node .*dist/server\.js" >/dev/null 2>&1 \
@@ -44,7 +42,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$project
-ExecStart=$node --env-file=$project/.env $project/dist/server.js
+ExecStart=$node --env-file-if-exists=$project/.env $project/dist/server.js
 # Values set here win over .env. The service is headless; npm run login opens a window when needed.
 Environment=OUTLOOK_INTERACTIVE=0
 Restart=on-failure

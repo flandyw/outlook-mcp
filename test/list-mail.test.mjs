@@ -27,6 +27,8 @@ test("lists live folders without search and reopens virtualized folder IDs acros
       <div role="toolbar"><button aria-label="Mark as unread">Mark as unread</button></div></section>
       <div role="menu" hidden><button role="menuitem">Download</button></div>
       <script>
+      // Real Outlook rewrites /mail/inbox/ to the bare /mail/ root once the inbox loads.
+      if (location.pathname === '/mail/inbox/') history.replaceState(null, '', '/mail/');
       window.restored=0; window.opened=0; window.searches=0;
       document.querySelector('input').onkeydown = e => { if(e.key==='Enter') window.searches++; };
       const scroller=document.querySelector('#scroller'), rows=document.querySelector('#rows');

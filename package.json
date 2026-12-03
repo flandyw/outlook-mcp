@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
     "test": "npm run build && node --test test/*.test.mjs",
-    "start": "node --env-file=.env dist/server.js",
+    "start": "node --env-file-if-exists=.env dist/server.js",
     "login": "node --env-file-if-exists=.env dist/cli.js login",
     "logout": "node --env-file-if-exists=.env dist/cli.js logout",
     "status": "node --env-file-if-exists=.env dist/cli.js status",

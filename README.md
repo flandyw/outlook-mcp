@@ -1,6 +1,16 @@
 # Outlook Web MCP
 
-A TypeScript MCP server, read-only by default, backed by a dedicated Playwright Chromium profile. Optional draft creation saves only to Drafts and cannot send. Search returns message summaries and message IDs. Read returns available message metadata, Markdown and indexed attachment metadata. Attachments are returned as temporary download links to the original file. Search scrolls the on-screen result list and returns only rows the adapter can identify. `mail_status` reports last-observed sign-in diagnostics and whether draft creation is enabled. Calendar search reads events rendered in day view; read_event returns their details and notes.
+A TypeScript MCP server, read-only by default, backed by a dedicated Playwright Chromium profile. Optional draft creation saves only to Drafts and cannot send. Search returns message summaries and message IDs. Read returns available message metadata, Markdown and indexed attachment metadata. Attachments are returned as temporary download links to the original file. `mail_status` reports last-observed sign-in diagnostics and whether draft creation is enabled. Calendar search lists events in a date range; read_event returns their details and notes.
+
+## How it reads mail
+
+The browser signs in to Outlook Web and stays signed in. The tools then call Outlook Web's own mailbox service (`/owa/service.svc` and `/searchservice/api/v2/query`) directly from Node, with the bearer token the signed-in tab already sends. Nothing is rendered or scrolled: a warm call takes about 0.1 s (search about 0.2–0.3 s), and calls run in parallel. The browser is only needed to sign in and to fetch tokens, so after the first call (about 4 s with a cold browser) it can close when idle while calls keep working.
+
+- The token lives in memory only, is never logged, and is dropped on sign-out. Tokens last 60–90 minutes. When one has under 15 minutes left, a fresh one is fetched in the background while calls keep using the current one. Outlook's sign-in library would otherwise reuse its cached token, so the refresh clears its cached access tokens (the long-lived sign-in stays) and reloads the mailbox. A rejected token triggers one refresh and one retry.
+- The mailbox time zone is read from the same requests, so calendar times carry the mailbox's UTC offset. The first calendar call of a run may wait up to a few seconds for it.
+- The service is undocumented. An answer in an unknown shape returns `UI_CHANGED`; for `list_mail`, `search_mail` and `search_events` the server then reads the rendered page instead, which still works but takes seconds to a minute. Outages (`NETWORK_ERROR`, `TIMEOUT`) are reported rather than retried through the page.
+- Reads through the service never mark mail as read.
+- `OUTLOOK_MAILBOX_SERVICE=0` turns this off: every tool then reads rendered pages as described in the rest of this section. `create_draft` and IDs issued by the rendered page (`ow1.` and UUIDs) always use the rendered page.
 
 This is an unofficial browser adapter, with no Microsoft Graph API registration
 required. It is not affiliated with Microsoft. Opening a message can mark it as
@@ -31,7 +41,9 @@ The tool resolves recipient pills, verifies a fresh **Draft saved** indicator an
 
 Mail/calendar queue jobs get one automatic retry for transient timeout, UI-change, network or browser failures, after reloading the mailbox and closing calendar tabs so the view is re-established. The original enqueue-time deadline and cancellation still apply. Auth/validation failures and storage pressure are not transient-view retries. Existing session-expiry recovery remains separate from auth-error reporting, and shares the single retry budget. Jobs stop being replayable before opening unread mail, starting a download, discarding a calendar editor, or after a successful batch item; unread restoration therefore runs once, not twice for a replay. Failures after those boundaries are reported without replay, including attachment-save failures.
 
-`list_mail` bypasses the search index, which can lag fresh arrivals. It navigates to a live folder URL, clearing active search, and scans up to 50 scroll windows. Parseable dates are sorted newest first within their original dated slots; rows with unparseable dates keep their original positions, and equal dates retain list order. `scan_limit_reached` warns when scanning hit a bound or stopped making progress; `truncated` also covers omitted rows beyond `limit`. Only visible unread prefixes/badges are used for `unread_only`. Focused/Other and other Outlook view settings still determine which rows are exposed. Folder IDs work with `read_mail`, `read_mails`, and `read_attachment`, including after restart when they carry an Outlook key; they reopen the folder, never fall back to search. Drafts are list-only: reads return `DRAFT_UNAVAILABLE` rather than opening an editable composer. Search and folder rows include `unread`.
+`list_mail` bypasses the search index, which can lag fresh arrivals. Through the mailbox service it returns the newest messages in the folder by received time; the inbox includes Focused and Other, `unread_only` asks the server for unread mail, and `truncated` means more messages exist beyond `limit`. IDs start with `ow2.` and work with `read_mail`, `read_mails` and `read_attachment`, including after restarts.
+
+On the rendered page (fallback, or `OUTLOOK_MAILBOX_SERVICE=0`), `list_mail` navigates to a live folder URL, clearing active search, and scans up to 50 scroll windows. Parseable dates are sorted newest first within their original dated slots; rows with unparseable dates keep their original positions, and equal dates retain list order. `scan_limit_reached` warns when scanning hit a bound or stopped making progress; `truncated` also covers omitted rows beyond `limit`. Only visible unread prefixes/badges are used for `unread_only`. Focused/Other and other Outlook view settings still determine which rows are exposed. Those folder IDs reopen the folder, never fall back to search. Drafts are list-only there: reads return `DRAFT_UNAVAILABLE` rather than opening an editable composer. Search and folder rows include `unread`.
 
 | Tool | Input | Returns |
 | --- | --- | --- |
@@ -47,15 +59,21 @@ Mail/calendar queue jobs get one automatic retry for transient timeout, UI-chang
 
 Every tool declares an output schema and returns machine-readable `structuredContent` plus a human-readable text fallback (not a duplicate JSON dump). Errors retain `isError` and include `code`, `message`, and `retryable`. Batch item errors use the same fields. All tools are read-only and non-destructive; only local `mail_status` is advertised as idempotent. Mail reads can transiently mark mail as read; the existing best-effort unread restoration remains in place.
 
-Attachments are fetched with Outlook's own **Download** command and moved into private temporary storage (disk-to-disk copy only if crossing filesystems), without buffering the whole file in Node. Only a small header is read to identify MIME type. The server does not convert, extract, open or run files. Files over 25 MiB are refused (`OUTLOOK_ATTACHMENT_MAX_MB`), using the visible size before download when available and checking the actual file size afterwards. Set `OUTLOOK_ATTACHMENTS=0` to remove the tool. Cloud (OneDrive/SharePoint) links cannot be downloaded.
+Through the mailbox service, attachments are fetched with `GetAttachment` and written to a private temporary file; cloud links and attached Outlook items return `ATTACHMENT_UNAVAILABLE`. On the rendered page, attachments are fetched with Outlook's own **Download** command and moved into private temporary storage (disk-to-disk copy only if crossing filesystems), without buffering the whole file in Node. Only a small header is read to identify MIME type. The server does not convert, extract, open or run files. Files over 25 MiB are refused (`OUTLOOK_ATTACHMENT_MAX_MB`), using the visible size before download when available and checking the actual file size afterwards. Set `OUTLOOK_ATTACHMENTS=0` to remove the tool. Cloud (OneDrive/SharePoint) links cannot be downloaded.
 
-Mail and calendar share one serialized browser queue. Each request's three-minute deadline begins at enqueue time and includes queue wait and browser launch. Cancelled/disconnected requests are skipped before they start, or stop at checkpoints between active steps, retaining unread/editor cleanup. MCP cancellation notifications match unique active request IDs across stateless POSTs; clients should use globally unique request IDs when sharing this endpoint. Ambiguous cancellation IDs are ignored rather than cancelling another client's work. Batches occupy one queue job; calendar batch reads are grouped by day to reuse verified day views, but results remain in input order. An item failure does not discard other results; cancellation/deadline errors terminate the job.
+Browser work (sign-in, token refresh and every rendered-page read) shares one serialized browser queue; mailbox-service calls do not use it. Each request's three-minute deadline begins at enqueue time and includes queue wait and browser launch. Cancelled/disconnected requests are skipped before they start, or stop at checkpoints between active steps, retaining unread/editor cleanup. MCP cancellation notifications match unique active request IDs across stateless POSTs; clients should use globally unique request IDs when sharing this endpoint. Ambiguous cancellation IDs are ignored rather than cancelling another client's work. Batches occupy one queue job; calendar batch reads are grouped by day to reuse verified day views, but results remain in input order. An item failure does not discard other results; cancellation/deadline errors terminate the job.
 
-`search_mail` scrolls Outlook’s result list until it has `limit` identifiable rows or the list stops rendering more. It still does not call a mail API, and it skips rows whose sender or subject it cannot see, so a broad query can return fewer hits than `limit`. Narrow queries stay faster and less ambiguous. A row can represent a conversation, not an individual message. When a conversation shows several expanded messages, `read_mail` returns each visible body separated by `---`, not necessarily the entire thread. Images are blocked; their alt text appears as `(image: …)`. Bodies are capped at `max_body_chars` (default and maximum 12,000 characters); `truncated` reports omitted content.
+`search_mail` asks Outlook's search service, across all mail folders, for up to `limit` messages newest first, using the same query syntax as the search box. Results come from Microsoft's search index, which can lag fresh arrivals by a minute or so; use `list_mail` for the newest mail. Through the service, `read_mail` returns one message: its body as text (including any quoted earlier messages), recipients, and attachments other than inline images.
 
-A result row with an Outlook item id (`data-item-id`) or conversation id (`data-convid`), including on a descendant of the row, gets a stable `ow1.` message ID. That ID embeds the search query plus the Outlook id, sender, subject, time and preview, so `read_mail` and `read_attachment` can run the search again and match the same row after a server restart or after the 30-minute in-memory cache expires. Treat the token as opaque mailbox metadata. Rows without either attribute still get a random UUID. Those temporary IDs, including ones already issued, keep working until they expire or the process restarts. A stable ID that no longer matches a single row returns `MESSAGE_CHANGED`.
+On the rendered page, `search_mail` scrolls Outlook’s result list until it has `limit` identifiable rows or the list stops rendering more, and it skips rows whose sender or subject it cannot see, so a broad query can return fewer hits than `limit`. Narrow queries stay faster and less ambiguous. A row can represent a conversation, not an individual message. When a conversation shows several expanded messages, `read_mail` returns each visible body separated by `---`, not necessarily the entire thread. Images are blocked; their alt text appears as `(image: …)`. Bodies are capped at `max_body_chars` (default and maximum 12,000 characters); `truncated` reports omitted content.
 
-`search_events` reads Outlook's day view from `start` through `end`, end-inclusive, at most 14 days. If you omit the dates, it uses the day the calendar opens. `query` filters the rendered title and location; it is not Outlook search syntax and does not look outside that range. Scanning stops after a day provides enough matches for `limit`; `scanned_start`, `scanned_end`, and `stopped_early` identify the actual scanned range, and `truncated` also covers omitted matches on the last scanned day. Results remain date-first. `event_id` expires after 30 minutes, as temporary mail IDs do. `read_event` opens that event's details peek. Notes use the same Markdown rules as mail: images become alt text, links are not followed, and the body is capped at 12,000 characters.
+On the rendered page, a result row with an Outlook item id (`data-item-id`) or conversation id (`data-convid`), including on a descendant of the row, gets a stable `ow1.` message ID. That ID embeds the search query plus the Outlook id, sender, subject, time and preview, so `read_mail` and `read_attachment` can run the search again and match the same row after a server restart or after the 30-minute in-memory cache expires. Treat the token as opaque mailbox metadata. Rows without either attribute still get a random UUID. Those temporary IDs, including ones already issued, keep working until they expire or the process restarts. A stable ID that no longer matches a single row returns `MESSAGE_CHANGED`.
+
+`get_mail_fingerprint` takes no input and returns `{ mail }`, a SHA-256 over the five newest of the 20 most recently received inbox messages (Focused and Other together), so a poller can detect new mail cheaply. It always uses the mailbox service (it never falls back to the rendered page, whose rows would hash differently) and takes about 0.1 s warm.
+
+`search_events` lists events from `start` through `end`, end-inclusive, at most 14 days; omitted dates mean today. Through the mailbox service this is one call for the whole range, times are ISO with the mailbox's UTC offset, events are in start order, `truncated` means more matches exist beyond `limit`, and `ev2.` event IDs survive restarts. `read_event` then returns the event's times, location, attendees with their responses, whether it recurs (not the pattern), and its notes as text.
+
+On the rendered page, `search_events` reads Outlook's day view from `start` through `end`; if you omit the dates, it uses the day the calendar opens. `query` filters the rendered title and location; it is not Outlook search syntax and does not look outside that range. Scanning stops after a day provides enough matches for `limit`; `scanned_start`, `scanned_end`, and `stopped_early` identify the actual scanned range, and `truncated` also covers omitted matches on the last scanned day. Results remain date-first. `event_id` expires after 30 minutes, as temporary mail IDs do. `read_event` opens that event's details peek. Notes use the same Markdown rules as mail: images become alt text, links are not followed, and the body is capped at 12,000 characters.
 
 `mail_status` reports **last observed** state, not a live authentication check. It does not start a browser, sign in, or query Outlook. Use the local control command `npm run status -- --check` for a live mailbox check.
 
@@ -69,8 +87,6 @@ Run these from the project directory on a machine with a graphical session for t
 npm ci
 npm run build
 npx playwright install chromium   # optional on Linux: falls back to /usr/bin/chromium
-umask 077
-printf 'MCP_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
 npm run login
 ```
 
@@ -90,7 +106,7 @@ The headless browser starts on the first request and closes after 20 idle minute
 
 To run in a terminal instead: `npm start`.
 
-The server binds to `127.0.0.1:8765` by default. Use `MCP_PORT` to change the port. Configure the MCP client for Streamable HTTP and pass `Authorization: Bearer <MCP_TOKEN>` using its secret settings. The local endpoint is `http://127.0.0.1:8765/mcp`. Clients that send an Origin header need that exact origin in `MCP_ALLOWED_ORIGINS`, a comma-separated list.
+The server binds to `127.0.0.1:8765` by default. Use `MCP_PORT` to change the port. Configure the MCP client for Streamable HTTP at `http://127.0.0.1:8765/mcp`. The endpoint has no application-level authentication. Clients that send an Origin header need that exact origin in `MCP_ALLOWED_ORIGINS`, a comma-separated list.
 
 ## Sign-in, sign-out and status
 
@@ -119,7 +135,7 @@ OUTLOOK_USERNAME=your-microsoft-sign-in-address
 OUTLOOK_PASSWORD=your-microsoft-password
 ```
 
-To keep the password out of `.env`, set `OUTLOOK_PASSWORD_FILE=/absolute/path/to/a/private/outlook-password` instead. Use one or the other: setting both stops the server at startup. The file must have mode `0600` (owner-only modes such as `0400` are fine) and hold only the password on its first line. Group or world permissions are rejected. Either way the password is plaintext readable by your OS account, so keep it out of syncing and backups. Chromium and `notify-send` are started without `OUTLOOK_PASSWORD` or `MCP_TOKEN` in their environment, and the password is never logged or returned by `mail_status`.
+To keep the password out of `.env`, set `OUTLOOK_PASSWORD_FILE=/absolute/path/to/a/private/outlook-password` instead. Use one or the other: setting both stops the server at startup. The file must have mode `0600` (owner-only modes such as `0400` are fine) and hold only the password on its first line. Group or world permissions are rejected. Either way the password is plaintext readable by your OS account, so keep it out of syncing and backups. Chromium and `notify-send` are started without `OUTLOOK_PASSWORD` in their environment, and the password is never logged or returned by `mail_status`.
 
 When `OUTLOOK_PASSWORD_FILE` is set, the server checks it before listening and exits if it is invalid. `npm run status` and `npm run status -- --check` check it too. A failure names the configured path and the problem (missing, not a regular file, unreadable, empty, or loose permissions). A missing file also lists similarly named files in the same directory as hints, but nothing substitutes a different file.
 
@@ -136,14 +152,14 @@ With credentials configured, `npm run login` attempts this unattended sign-in. U
 
 ## Access from another tailnet device
 
-Restrict access to the host's HTTPS port in your tailnet policy before publishing the service. Run this on the browser host while the server is running.
+Tailnet policy controls remote access. Grant access to the Serve port only to trusted users or devices. Anyone who can reach the endpoint can use its mailbox tools. Run this on the browser host while the server is running.
 
 ```bash
 tailscale serve --bg http://127.0.0.1:8765
 tailscale serve status
 ```
 
-Use the reported HTTPS address with `/mcp` appended and the same bearer header. If HTTPS certificates are not enabled for the tailnet, serve plain HTTP on the same port instead (traffic is still encrypted by WireGuard): `tailscale serve --bg --http=8765 http://127.0.0.1:8765`, then use `http://<machine>.<tailnet>.ts.net:8765/mcp`. Address the server by its MagicDNS name; Serve does not answer on the bare tailnet IP. Remove it with `tailscale serve --http=8765 off`. Tailscale Serve requires a client with access to the tailnet. Serve proxies the service on that address, so check existing Serve routes before applying the command. This project does not change your Tailscale policy or install a background service.
+Use the reported HTTPS address with `/mcp` appended. If HTTPS certificates are not enabled for the tailnet, serve plain HTTP on the same port instead (traffic is still encrypted by WireGuard): `tailscale serve --bg --http=8765 http://127.0.0.1:8765`, then use `http://<machine>.<tailnet>.ts.net:8765/mcp`. Address the server by its MagicDNS name; Serve does not answer on the bare tailnet IP. Remove it with `tailscale serve --http=8765 off`. Tailscale Serve requires a client with access to the tailnet. Serve proxies the service on that address, so check existing Serve routes before applying the command. This project does not change your Tailscale policy or install a background service.
 
 ## Verification
 
@@ -151,9 +167,9 @@ Use the reported HTTPS address with `/mcp` appended and the same bearer header. 
 npm test
 ```
 
-Tests use Playwright's Chromium, falling back to `/usr/bin/chromium` on Linux (override with `CHROMIUM_PATH`). The tests exercise Chromium fixtures (including expired sessions, the account picker, automatic sign-in, crashes, hangs, network loss and sign-in/sign-out), password-file checks, the authenticated MCP handshake, `mail_status`, and the control socket. The fixture does not validate selectors against your signed-in Outlook layout. After sign-in, search for a known unread email, call `read_mail` with its returned ID, and verify its subject, body and unread state in Outlook.
+Tests use Playwright's Chromium, falling back to `/usr/bin/chromium` on Linux (override with `CHROMIUM_PATH`). The tests exercise Chromium fixtures (including expired sessions, the account picker, automatic sign-in, crashes, hangs, network loss and sign-in/sign-out), password-file checks, the MCP handshake, `mail_status`, and the control socket. The fixture does not validate selectors against your signed-in Outlook layout. After sign-in, search for a known unread email, call `read_mail` with its returned ID, and verify its subject, body and unread state in Outlook.
 
-Temporary search result IDs expire after 30 minutes or on server restart. Stable `ow1.` IDs do not. Error codes:
+Temporary (UUID) message and event IDs expire after 30 minutes or on server restart. `ow2.`, `ow1.` and `ev2.` IDs do not. Error codes:
 
 - `UNKNOWN_MESSAGE`: the ID is unknown, malformed, or a temporary ID that expired. Search again.
 - `MESSAGE_CHANGED`: the result moved or no longer matches one row. Search again.

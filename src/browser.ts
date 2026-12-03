@@ -37,13 +37,11 @@ export class ProfileLockedError extends Error {
 // Variables a visible sign-in window needs from the desktop session that asked for it.
 export const displayVariables = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as const;
 
-// Secrets the server reads from .env. Child processes (Chromium, notify-send) never inherit them.
-const secretVariables = new Set(["MCP_TOKEN", "OUTLOOK_PASSWORD"]);
-
+// Child processes (Chromium, notify-send) never inherit the Outlook password.
 export function childEnv(extra: Partial<Record<string, string>> = {}) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries({ ...process.env, ...extra })) {
-    if (value !== undefined && !secretVariables.has(key)) env[key] = value;
+    if (value !== undefined && key !== "OUTLOOK_PASSWORD") env[key] = value;
   }
   return env;
 }

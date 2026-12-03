@@ -1,10 +1,15 @@
 import type { BrowserContext, Locator, Page } from "playwright";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readdir, rm, stat, open } from "node:fs/promises";
+import { readdir, rm, stat, open, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { launch, mailbox, outlookOrigins, profileDir, ProfileLockedError, safeOrigin, signInOrigins } from "./browser.js";
 import { credentialsSummary, inspectPasswordFile, isMicrosoftLogin, PasswordFileError, passwordSource, reauthenticate, resumeSignIn, SignInError } from "./reauth.js";
 import { formatBody, type BodyPart } from "./format.js";
+import { attachmentContent, attachmentRequest, decodeId, folderRequest, getItemsRequest, isServiceFormatError, listedAttachments,
+  mailFrom, mailIdPattern, MailboxService, messageItems, messageProperties, parseFolder, parseInbox, parseSearch, searchRequest,
+  serviceRequest, timeZoneFrom, tokenFrom, type OwaSession } from "./owa-api.js";
 import { z } from "zod";
 
 export const draftInput = z.object({
@@ -123,6 +128,18 @@ function mailMetadata(root: Element, { s, row }: { s: typeof selectors; row: Row
 const temporaryIdMs = 30 * 60_000;
 /** Upper bound for `search_mail`'s limit. Higher values only help when Outlook will render more rows. */
 export const searchResultLimit = 40;
+/** A mailbox token with less than this long left is not used. */
+const owaTokenMarginMs = 5 * 60_000;
+/** Below this much time left, a fresh token is fetched in the background while the current one is still used. */
+const owaRefreshAheadMs = 15 * 60_000;
+const owaTokenWaitMs = 15_000;
+const owaTimeZoneWaitMs = 8_000;
+
+function checkBodyChars(maxBodyChars: number) {
+  if (!Number.isInteger(maxBodyChars) || maxBodyChars < 1 || maxBodyChars > 12000) {
+    throw new MailError("INVALID_RANGE", "max_body_chars must be an integer from 1 to 12000.");
+  }
+}
 const mailScrollLimit = 50;
 
 export async function waitForSurface(page: Page, surface: Locator, timeout: number, checkpoint = () => {}) {
@@ -217,6 +234,13 @@ export interface OutlookOptions {
   launchVisible?: (display: Record<string, string>) => Promise<BrowserContext>;
   /** Called when the sign-in state changes because of a mail operation. */
   onAuthChange?: (state: AuthState, detail?: { code: string; message: string; at: string }) => void;
+  /**
+   * Read mail and calendar through Outlook Web's own mailbox service with the signed-in tab's token,
+   * instead of rendering and scrolling pages. The browser is then only needed to sign in and refresh tokens.
+   */
+  mailboxService?: boolean;
+  /** fetch used for mailbox-service calls (tests). */
+  fetch?: typeof fetch;
 }
 
 const interactiveMode = () => process.env.OUTLOOK_INTERACTIVE === "1";
@@ -245,6 +269,13 @@ export class Outlook {
   private idleTimer?: NodeJS.Timeout;
   private context?: BrowserContext;
   private page?: Page;
+  /** The mailbox token the mail tab last sent to Outlook's own service. Memory only; outlives the browser. */
+  private owaSession?: OwaSession;
+  private mailboxTimeZone?: string;
+  private sessionRefresh?: Promise<OwaSession>;
+  /** Counts tokens seen on the tab's requests, so a reload can tell when the page has sent one. */
+  private tokensSeen = 0;
+  private service?: MailboxService;
   /** Tabs owned by another read-only surface, such as calendar. Mail must not type into them. */
   private reserved = new Set<Page>();
   private queue = Promise.resolve();
@@ -291,6 +322,7 @@ export class Outlook {
   }
 
   private setAuth(state: AuthState, detail?: { code: string; message: string; at: string }) {
+    if (state === "signed_out") this.owaSession = undefined;
     if (state === this.auth) return;
     this.auth = state;
     this.options.onAuthChange?.(state, detail);
@@ -328,6 +360,7 @@ export class Outlook {
         console.error("outlook-mcp: the Outlook tab crashed. The next request opens a new one.");
         void page.close().catch(() => {});
       });
+      page.on("request", request => this.noteServiceRequest(request));
       this.page = page;
       this.lastSearchQuery = undefined;
       this.loadedAt = 0;
@@ -545,6 +578,8 @@ export class Outlook {
         throw new MailError("UNSAFE_PROFILE", "Refusing to delete " + dir + " because it does not look like a browser profile.");
       }
       await rm(dir, { recursive: true, force: true });
+      this.owaSession = undefined;
+      this.mailboxTimeZone = undefined;
       this.references.clear();
       this.lastError = undefined;
       this.lastSuccessAt = undefined;
@@ -756,7 +791,9 @@ export class Outlook {
   }
 
   private async showingFolder(page: Page, folder: MailFolder) {
-    if (!outlookOrigins.has(safeOrigin(page.url())) || !new RegExp("/mail/(?:u/\\d+/)?" + folder + "/?$").test(new URL(page.url()).pathname)) return false;
+    // Outlook redirects /mail/inbox/ to the bare /mail/ root, which is the inbox.
+    const path = folder === "inbox" ? "(?:inbox/?)?" : folder + "/?";
+    if (!outlookOrigins.has(safeOrigin(page.url())) || !new RegExp("^/mail/(?:u/\\d+/)?" + path + "$").test(new URL(page.url()).pathname)) return false;
     const box = page.locator("#topSearchInput").or(page.getByRole("searchbox")).first();
     return await box.inputValue({ timeout: 500 }).catch(() => null) === "";
   }
@@ -916,6 +953,14 @@ export class Outlook {
     if (!mailFolders.includes(folder) || !Number.isInteger(limit) || limit < 1 || limit > searchResultLimit) {
       throw new MailError("INVALID_RANGE", "Pass a well-known folder and an integer limit from 1 to 40.");
     }
+    return this.viaMailbox(async mailbox => {
+      const { messages, more } = parseFolder(await mailbox.service("FindItem", folderRequest(folder, limit, unreadOnly), signal));
+      return { messages, folder, scope: "rendered_folder_list" as const, scan_limit_reached: false, truncated: more, ambiguous_results_omitted: 0 };
+    }, () => this.listRendered(folder, limit, unreadOnly, signal));
+  }
+
+  /** list_mail from the rendered folder view: navigates, scrolls and reads rows. */
+  listRendered(folder: MailFolder = "inbox", limit = 10, unreadOnly = false, signal?: AbortSignal) {
     return this.run(async page => {
       const { rows, scan_limit_reached } = await this.gatherRows(page, "", Infinity, folder);
       const identifiable = this.hitsFrom(rows);
@@ -936,6 +981,150 @@ export class Outlook {
     }, signal);
   }
 
+  /** The newest inbox rows for the mail fingerprint, Focused and Other together, from the mailbox service. */
+  latestInbox(limit: number, signal?: AbortSignal) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > searchResultLimit) {
+      throw new MailError("INVALID_RANGE", "Pass an integer limit from 1 to 40.");
+    }
+    if (!this.mailboxEnabled) {
+      return this.listRendered("inbox", limit, false, signal)
+        .then(({ messages }) => ({ messages: messages.map(({ sender, subject, received_at }) => ({ sender, subject, received_at })) }));
+    }
+    return this.useMailbox(async mailbox => ({ messages: parseInbox(await mailbox.service("FindItem", folderRequest("inbox", limit), signal)) }));
+  }
+
+  get mailboxEnabled() {
+    return this.options.mailboxService === true;
+  }
+
+  get mailbox() {
+    return this.service ??= new MailboxService(rejected => this.mailboxSession(rejected), this.options.fetch);
+  }
+
+  /**
+   * Runs mailbox-service work outside the browser queue (calls run in parallel), recording the outcome
+   * the way browser operations do. The browser is only used when a token has to be fetched.
+   */
+  async useMailbox<T>(work: (mailbox: MailboxService) => Promise<T>): Promise<T> {
+    if (this.busy) throw this.busyError();
+    try {
+      const value = await work(this.mailbox);
+      this.lastSuccessAt = new Date().toISOString();
+      this.setAuth("signed_in");
+      return value;
+    } catch (error) {
+      const failure = this.classify(error);
+      this.lastError = { code: failure.code, message: failure.message, at: new Date().toISOString() };
+      if (failure.code === "AUTH_REQUIRED") this.setAuth("signed_out", this.lastError);
+      throw failure;
+    }
+  }
+
+  /** Mailbox service first; if Outlook answers in a shape this adapter does not know, read the rendered page instead. */
+  private async viaMailbox<T>(work: (mailbox: MailboxService) => Promise<T>, rendered: () => Promise<T>) {
+    if (!this.mailboxEnabled) return rendered();
+    try {
+      return await this.useMailbox(work);
+    } catch (error) {
+      if (!isServiceFormatError(error)) throw error;
+      console.error("outlook-mcp: mailbox service: " + (error as Error).message + " Reading the rendered page instead.");
+      return rendered();
+    }
+  }
+
+  /** Records the token, origin and time zone the Outlook tab sends with its own mailbox-service calls. */
+  private noteServiceRequest(request: import("playwright").Request) {
+    let url: URL;
+    try { url = new URL(request.url()); } catch { return; }
+    if (!outlookOrigins.has(url.origin) || !serviceRequest.test(url.pathname)) return;
+    const headers = request.headers();
+    let body: string | null = null;
+    try { body = request.postData(); } catch {}
+    const timeZone = timeZoneFrom(body, headers["x-owa-urlpostdata"]);
+    if (timeZone) this.mailboxTimeZone = timeZone;
+    const token = tokenFrom(headers);
+    if (!token) return;
+    this.tokensSeen++;
+    if (token.authorization !== this.owaSession?.authorization) this.owaSession = { ...token, origin: url.origin, timeZone: this.mailboxTimeZone };
+  }
+
+  private mailboxSession(rejected?: OwaSession): Promise<OwaSession> {
+    if (this.busy) return Promise.reject(this.busyError());
+    if (rejected && this.owaSession?.authorization === rejected.authorization) this.owaSession = undefined;
+    const current = this.owaSession;
+    const left = current ? current.expiresAt - Date.now() : 0;
+    if (current && left > owaTokenMarginMs) {
+      // Refresh before expiry so callers never wait for the browser.
+      if (left < owaRefreshAheadMs) void this.refreshSession().catch(error => console.error("outlook-mcp: background token refresh: " + (error as Error).message));
+      return Promise.resolve({ ...current, timeZone: this.mailboxTimeZone ?? current.timeZone });
+    }
+    return this.refreshSession();
+  }
+
+  /** Loads Outlook in the browser to pick up a fresh token. Concurrent callers share one refresh. */
+  private refreshSession() {
+    this.sessionRefresh ??= this.run(page => this.reloadForToken(page)).finally(() => { this.sessionRefresh = undefined; });
+    return this.sessionRefresh;
+  }
+
+  /**
+   * The mailbox time zone appears in Outlook's requests a few seconds after its first token. Calendar
+   * dates depend on it, so calendar calls wait briefly for it once; it is then kept for the whole run.
+   */
+  async ensureTimeZone(signal?: AbortSignal) {
+    if (this.mailboxTimeZone) return;
+    await this.run(async page => {
+      await this.ensureMailbox(page);
+      const deadline = Date.now() + owaTimeZoneWaitMs;
+      while (!this.mailboxTimeZone && Date.now() < deadline) {
+        this.checkpoint();
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }, signal);
+    if (!this.mailboxTimeZone) console.error("outlook-mcp: Outlook did not reveal the mailbox time zone; calendar times use UTC.");
+  }
+
+  private freshSession(minimumMs: number) {
+    const session = this.owaSession;
+    return session && session.expiresAt - Date.now() > minimumMs ? { ...session, timeZone: this.mailboxTimeZone ?? session.timeZone } : undefined;
+  }
+
+  /**
+   * Makes sure the signed-in tab has sent a token with time to spare. Outlook's sign-in library reuses a
+   * cached token until it nearly expires, so when the current one is short-lived its cached access
+   * tokens are dropped (the long-lived sign-in stays) and the mailbox reloads to get a new one.
+   */
+  private async reloadForToken(page: Page) {
+    await this.ensureMailbox(page);
+    const ready = this.freshSession(owaRefreshAheadMs);
+    if (ready) return ready;
+    this.checkpoint();
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) if (/\|accesstoken\|/i.test(key)) localStorage.removeItem(key);
+      for (const key of Object.keys(localStorage)) {
+        if (!/^msal\.(?:\d+\.)?token\.keys\./.test(key)) continue;
+        try {
+          const index = JSON.parse(localStorage.getItem(key) ?? "{}");
+          if (Array.isArray(index.accessToken)) index.accessToken = index.accessToken.filter((entry: string) => localStorage.getItem(entry) !== null);
+          localStorage.setItem(key, JSON.stringify(index));
+        } catch {}
+      }
+    }).catch(() => {});
+    const seen = this.tokensSeen;
+    await this.ensureMailbox(page, true);
+    const deadline = Date.now() + owaTokenWaitMs;
+    while (Date.now() < deadline) {
+      this.checkpoint();
+      // The first token the reloaded tab sends is the one its sign-in library chose.
+      if (this.tokensSeen > seen) {
+        const session = this.freshSession(owaTokenMarginMs);
+        if (session) return session;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new MailError("UI_CHANGED", "Outlook did not send a usable mailbox token after reloading.");
+  }
+
   private pruneReferences() {
     for (const [id, reference] of this.references) {
       if (reference.expires <= Date.now() || this.references.size > 500) this.references.delete(id);
@@ -943,6 +1132,14 @@ export class Outlook {
   }
 
   search(query: string, limit: number, signal?: AbortSignal) {
+    return this.viaMailbox(async mailbox => ({
+      messages: parseSearch(await mailbox.search(searchRequest(query, limit), signal)).slice(0, limit),
+      scope: "rendered_search_results" as const, ambiguous_results_omitted: 0,
+    }), () => this.searchRendered(query, limit, signal));
+  }
+
+  /** search_mail through the rendered search box and result list. */
+  searchRendered(query: string, limit: number, signal?: AbortSignal) {
     return this.run(async page => {
       const { rows } = await this.gatherRows(page, query, limit);
       const hits = this.hitsFrom(rows);
@@ -1145,6 +1342,15 @@ export class Outlook {
   }
 
   async read(id: string, maxBodyChars = 12000, signal?: AbortSignal) {
+    const itemId = decodeId(id, mailIdPattern);
+    if (itemId) {
+      checkBodyChars(maxBodyChars);
+      return this.useMailbox(async mailbox => {
+        const [answer] = messageItems(await mailbox.service("GetItem", getItemsRequest([itemId], messageProperties, "Text"), signal));
+        if (!answer || answer.error) throw answer?.error ?? new MailError("UNKNOWN_MESSAGE", "That message no longer exists.");
+        return mailFrom(answer.item, id, maxBodyChars);
+      });
+    }
     const reference = this.reference(id);
     return this.run(page => this.readOnPage(page, reference, id, maxBodyChars), signal);
   }
@@ -1327,6 +1533,36 @@ export class Outlook {
 
   readMails(ids: string[], maxBodyChars = 12000, signal?: AbortSignal) {
     if (!ids.length || ids.length > 10) throw new MailError("INVALID_RANGE", "Pass 1 to 10 message IDs.");
+    return this.readMailsMixed(ids, maxBodyChars, signal);
+  }
+
+  private async readMailsMixed(ids: string[], maxBodyChars: number, signal?: AbortSignal) {
+    const direct = ids.flatMap((message_id, index) => {
+      const itemId = decodeId(message_id, mailIdPattern);
+      return itemId ? [{ message_id, index, itemId }] : [];
+    });
+    if (!direct.length) return this.readMailsRendered(ids, maxBodyChars, signal);
+    checkBodyChars(maxBodyChars);
+    type Result = { message_id: string; data?: ReturnType<typeof mailFrom>; error?: ReturnType<typeof errorInfo> };
+    const results: Result[] = new Array(ids.length);
+    // One GetItem call reads every mailbox-service ID; older IDs still go through the rendered page.
+    const rest = ids.filter((_, index) => !direct.some(item => item.index === index));
+    const [answers, rendered] = await Promise.all([
+      this.useMailbox(async mailbox => messageItems(await mailbox.service("GetItem", getItemsRequest(direct.map(item => item.itemId), messageProperties, "Text"), signal))),
+      rest.length ? this.readMailsRendered(rest, maxBodyChars, signal) : Promise.resolve({ results: [] as Result[] }),
+    ]);
+    direct.forEach((item, position) => {
+      const answer = answers[position];
+      results[item.index] = answer?.item
+        ? { message_id: item.message_id, data: mailFrom(answer.item, item.message_id, maxBodyChars) }
+        : { message_id: item.message_id, error: errorInfo(answer?.error ?? new MailError("UNKNOWN_MESSAGE", "That message no longer exists.")) };
+    });
+    let next = 0;
+    for (let index = 0; index < ids.length; index++) if (!results[index]) results[index] = rendered.results[next++];
+    return { results };
+  }
+
+  private readMailsRendered(ids: string[], maxBodyChars = 12000, signal?: AbortSignal) {
     return this.run(async page => {
       const results = [];
       for (const message_id of ids) {
@@ -1366,6 +1602,8 @@ export class Outlook {
    */
   async downloadAttachment<T extends Record<string, unknown>>(id: string, attachment: number | string, maxBytes: number,
     consume: (file: { path: string; name: string; size_bytes: number; head: Buffer }) => Promise<T>, signal?: AbortSignal) {
+    const itemId = decodeId(id, mailIdPattern);
+    if (itemId) return this.downloadFromMailbox(id, itemId, attachment, maxBytes, consume, signal);
     const reference = this.reference(id);
     return this.run(async page => {
       const opened = await this.openMessage(page, reference);
@@ -1436,6 +1674,48 @@ export class Outlook {
         if (opened.wasUnread) await this.restoreUnread(page);
       }
     }, signal);
+  }
+
+  private downloadFromMailbox<T extends Record<string, unknown>>(id: string, itemId: string, attachment: number | string, maxBytes: number,
+    consume: (file: { path: string; name: string; size_bytes: number; head: Buffer }) => Promise<T>, signal?: AbortSignal) {
+    return this.useMailbox(async mailbox => {
+      const [answer] = messageItems(await mailbox.service("GetItem", getItemsRequest([itemId], ["Attachments"]), signal));
+      if (!answer || answer.error) throw answer?.error ?? new MailError("UNKNOWN_MESSAGE", "That message no longer exists.");
+      const listed = listedAttachments(answer.item);
+      if (!listed.length) throw new MailError("NO_ATTACHMENTS", "This message has no downloadable attachments.");
+      const names = listed.map(entry => entry.name);
+      let index: number;
+      if (typeof attachment === "number") {
+        index = attachment;
+      } else {
+        let found = names.flatMap((name, position) => name === attachment ? [position] : []);
+        if (!found.length) found = names.flatMap((name, position) => name.toLowerCase() === attachment.toLowerCase() ? [position] : []);
+        if (found.length > 1) throw new MailError("AMBIGUOUS_ATTACHMENT", "Several attachments share that name. Pass its index instead.");
+        index = found[0] ?? -1;
+      }
+      const chosen = listed[index];
+      if (!chosen) throw new MailError("UNKNOWN_ATTACHMENT", "No such attachment. Available: " + JSON.stringify(names));
+      if (chosen.cloud) throw new MailError("ATTACHMENT_UNAVAILABLE", "This attachment is a cloud link (OneDrive or SharePoint) and cannot be downloaded.");
+      if (!chosen.file || !chosen.id) throw new MailError("ATTACHMENT_UNAVAILABLE", "Attached Outlook items cannot be downloaded.");
+      // Outlook's size includes some metadata, so allow a little over the limit before downloading.
+      if (chosen.size_bytes !== null && chosen.size_bytes > maxBytes * 1.05 + 65536) {
+        throw new MailError("ATTACHMENT_TOO_LARGE", "The attachment size exceeds the configured limit.");
+      }
+      const content = attachmentContent(await mailbox.service("GetAttachment", attachmentRequest(chosen.id), signal, 120_000));
+      if (content.length > maxBytes) {
+        throw new MailError("ATTACHMENT_TOO_LARGE", "The attachment is " + Math.ceil(content.length / 1048576) + " MB, over the " +
+          Math.floor(maxBytes / 1048576) + " MB limit.");
+      }
+      const dir = await mkdtemp(join(tmpdir(), "outlook-mcp-attachment-"));
+      try {
+        const path = join(dir, "download");
+        await writeFile(path, content, { mode: 0o600 });
+        const payload = await consume({ path, name: chosen.name, size_bytes: content.length, head: content.subarray(0, 8192) });
+        return { message_id: id, name: chosen.name, size_bytes: content.length, ...payload };
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   }
 
   private async extract(page: Page, row: Row, id: string, maxBodyChars: number) {

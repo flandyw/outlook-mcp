@@ -42,8 +42,11 @@ Outlook.prototype.search = function (query, limit, signal) {
 };
 Outlook.prototype.list = function (folder, limit, unreadOnly, signal) {
   return this.run(async () => ({ scope: "rendered_folder_list", folder, scan_limit_reached: false, truncated: false,
-    ambiguous_results_omitted: 0, messages: [{ message_id: id, sender: mail.sender, subject: mail.subject,
+    ambiguous_results_omitted: 0, messages: [{ message_id: id, sender: mail.sender, subject: "Fresh " + folder + " fixture",
       received_at: null, has_attachments: true, snippet: "Fresh fixture", unread: true }] }), signal);
+};
+Outlook.prototype.latestInbox = function (limit, signal) {
+  return this.run(async () => ({ messages: [{ sender: "Ada", subject: "Fixture inbox " + limit, received_at: "2026-11-12T00:00:00.000Z" }] }), signal);
 };
 Outlook.prototype.readOnPage = async function (page, ref, message_id, limit) {
   return { ...mail, message_id, body_markdown: mail.body_markdown.slice(0, limit), truncated: limit < mail.body_markdown.length };

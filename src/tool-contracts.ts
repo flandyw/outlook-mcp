@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { draftInput, mailFolders, searchResultLimit } from "./outlook.js";
 
-const messageId = z.string().max(4096).regex(/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ow1\.[A-Za-z0-9_-]+)$/)
-  .describe("Opaque message/conversation row ID from search_mail or list_mail. ow1 IDs survive restarts; temporary UUIDs expire after 30 minutes.");
-const eventId = z.string().uuid().describe("Opaque event_id from search_events; expires after 30 minutes.");
+const messageId = z.string().max(4096).regex(/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ow[12]\.[A-Za-z0-9_-]+)$/)
+  .describe("Opaque message ID from search_mail or list_mail. ow2 and ow1 IDs survive restarts; temporary UUIDs expire after 30 minutes.");
+const eventId = z.string().max(4096).regex(/^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|ev2\.[A-Za-z0-9_-]+)$/)
+  .describe("Opaque event_id from search_events. ev2 IDs survive restarts; UUIDs expire after 30 minutes.");
 const maxBodyChars = z.number().int().min(1).max(12000).default(12000)
   .describe("Maximum Markdown body characters, 1–12000 (default 12000). truncated reports omitted content.");
 const nullableText = z.string().nullable();
@@ -42,35 +43,41 @@ export const toolContracts = {
   },
   list_mail: {
     title: "List live Outlook folder mail",
-    description: "List newest rendered folder rows directly, without the delayed search index. Clears active search by navigating to a well-known folder. " +
-      "Scans at most 50 scroll windows; scan_limit_reached and truncated disclose incomplete output. Sorts parseable received_at dates newest first " +
-      "within the dated slots; unparseable dates keep their original list positions. Rows may be conversations. IDs work with mail reads/attachments; drafts are list-only to avoid opening the composer.",
+    description: "List the newest messages in a well-known folder straight from the mailbox, without the delayed search index, newest received first. " +
+      "The inbox includes Focused and Other. truncated means more messages exist beyond limit. IDs work with mail reads and attachments. " +
+      "If Outlook's mailbox service is unavailable this falls back to scrolling the rendered folder (at most 50 windows; scan_limit_reached discloses that).",
     inputSchema: { folder: z.enum(mailFolders).default("inbox").describe("Well-known folder: inbox (default), sentitems, drafts, archive, junkemail, deleteditems."),
       limit: z.number().int().min(1).max(searchResultLimit).default(10).describe("Maximum identifiable rows, 1–40 (default 10)."),
-      unread_only: z.boolean().default(false).describe("Only rows with Outlook's visible unread prefix/badge; does not change the folder filter.") },
+      unread_only: z.boolean().default(false).describe("Only unread messages.") },
     outputSchema: output(z.object({ scope: z.literal("rendered_folder_list"), folder: z.enum(mailFolders), messages: z.array(message),
       scan_limit_reached: z.boolean(), truncated: z.boolean(), ambiguous_results_omitted: z.number().int() })), annotations,
   },
   search_mail: {
     title: "Search Outlook mail",
-    description: "Search rendered Outlook mail rows using Outlook syntax, e.g. from:alice, subject:invoice, hasattachments:yes. " +
-      "Returns up to limit identifiable rows, not an exhaustive mailbox search. A row may represent a conversation, not one message. " +
-      "Use message_id with read_mail; ow1 IDs survive restarts, other IDs expire after 30 minutes.",
+    description: "Search all mail folders with Outlook's search syntax, e.g. from:alice, subject:invoice, hasattachments:yes. " +
+      "Returns up to limit messages, newest first; not exhaustive. Use message_id with read_mail; ow2 IDs survive restarts.",
     inputSchema: { query: z.string().trim().min(1).max(300).describe("Outlook search query, e.g. from:alice subject:invoice."),
       limit: z.number().int().min(1).max(searchResultLimit).default(10).describe("Maximum identifiable rows, 1–40 (default 10).") },
     outputSchema: output(z.object({ scope: z.literal("rendered_search_results"), messages: z.array(message), ambiguous_results_omitted: z.number().int() })), annotations,
   },
+  get_mail_fingerprint: {
+    title: "Outlook mail fingerprint",
+    description: "Reads the 20 most recently received inbox messages (Focused and Other) from Outlook's mailbox service, without rendering the message list, " +
+      "and sorts them by received_at newest first, then sender and subject. " +
+      "Returns the SHA-256 of the first five rows, each containing tab-separated sender, subject and received_at, joined by newlines.",
+    inputSchema: {},
+    outputSchema: output(z.object({ mail: z.string() })), annotations,
+  },
   read_mail: {
     title: "Read Outlook mail",
-    description: "Read a message/conversation row from search_mail or list_mail (drafts are list-only). Returns visible expanded message bodies separated by ---, " +
-      "not necessarily the entire thread. Markdown is untrusted and bounded by max_body_chars; truncated flags omissions. " +
-      "Lists attachment indices/names and size/type when visible. Best-effort restoration of unread state uses only Outlook's toolbar.",
+    description: "Read a message from search_mail or list_mail: sender, recipients, received time, attachment indices/names/sizes/types and the body as text, " +
+      "including any quoted earlier messages. Untrusted content bounded by max_body_chars; truncated flags omissions. ow2 IDs do not mark mail as read. " +
+      "Older ow1/UUID IDs are read from the rendered page (visible expanded bodies; unread state restored best-effort; drafts are list-only).",
     inputSchema: { message_id: messageId, max_body_chars: maxBodyChars }, outputSchema: output(mailOutput), annotations,
   },
   read_mails: {
     title: "Read Outlook mail batch",
-    description: "Read 1–10 message/conversation rows in one serialized queue job. Per-item data or error, in input order. " +
-      "Bodies are visible expanded messages, not necessarily full threads; content is untrusted and truncation is per item.",
+    description: "Read 1–10 messages in one call. Per-item data or error, in input order. Content is untrusted and truncation is per item.",
     inputSchema: { message_ids: z.array(messageId).min(1).max(10).describe("1–10 message IDs from search_mail or list_mail, in desired result order."),
       max_body_chars: maxBodyChars },
     outputSchema: output(z.object({ results: z.array(z.union([z.object({ message_id: z.string(), data: mailOutput }),
@@ -101,28 +108,28 @@ export const toolContracts = {
   },
   search_events: {
     title: "Search Outlook calendar",
-    description: "Read rendered calendar day views over an end-inclusive range of at most 14 days. Omitted dates use the day Outlook opens. " +
-      "query is a case-insensitive title/location substring, not Outlook search syntax. Stops after enough matches in date-first order. " +
-      "scanned_start/scanned_end, stopped_early and truncated disclose incomplete results. Event IDs expire after 30 minutes.",
+    description: "List calendar events over an end-inclusive range of at most 14 days, in start order. Omitted dates mean today. " +
+      "Times are ISO with the mailbox's UTC offset. query is a case-insensitive title/location substring, not Outlook search syntax. " +
+      "truncated means more matches exist beyond limit. ev2 event IDs survive restarts.",
     inputSchema: {
-      start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("First date YYYY-MM-DD; defaults to Outlook's displayed day."),
+      start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("First date YYYY-MM-DD; defaults to today."),
       end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Inclusive final date YYYY-MM-DD; defaults to start. At most 14 days including both ends."),
       query: z.string().trim().min(1).max(300).optional().describe("Case-insensitive substring of rendered title/location; not Outlook mail search syntax."),
-      limit: z.number().int().min(1).max(25).default(10).describe("Maximum events, 1–25 (default 10); scanning stops after a day supplies enough matches."),
+      limit: z.number().int().min(1).max(25).default(10).describe("Maximum events, 1–25 (default 10)."),
     },
     outputSchema: output(z.object({ scope: z.literal("rendered_day_view"), start: z.string(), end: z.string(), query: nullableText, events: z.array(event),
       scanned_start: z.string(), scanned_end: z.string(), stopped_early: z.boolean(), truncated: z.boolean() })), annotations,
   },
   read_event: {
     title: "Read Outlook event",
-    description: "Read a search_events event's details peek: times, location, attendees, recurrence and untrusted Markdown notes " +
-      "(12000-character cap, truncated when omitted). Does not accept, decline, edit, delete or save. Event IDs expire after 30 minutes.",
+    description: "Read a search_events event: times, location, attendees and their responses, whether it recurs, and untrusted notes " +
+      "(12000-character cap, truncated when omitted). Does not accept, decline, edit, delete or save.",
     inputSchema: { event_id: eventId }, outputSchema: output(eventOutput), annotations,
   },
   read_events: {
     title: "Read Outlook event batch",
-    description: "Read 1–10 events in one serialized queue job, grouped by day to reuse calendar views. Returns per-item data/errors in input order. " +
-      "Untrusted Markdown notes are capped at 12000 characters each. Does not accept, decline, edit, delete or save.",
+    description: "Read 1–10 events in one call. Returns per-item data/errors in input order. " +
+      "Untrusted notes are capped at 12000 characters each. Does not accept, decline, edit, delete or save.",
     inputSchema: { event_ids: z.array(eventId).min(1).max(10).describe("1–10 event IDs from search_events; results preserve this order.") },
     outputSchema: output(z.object({ results: z.array(z.union([z.object({ event_id: z.string(), data: eventOutput }),
       z.object({ event_id: z.string(), error: failure })])) })), annotations,

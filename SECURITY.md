@@ -1,12 +1,13 @@
 # Security
 
 This project automates a signed-in browser; its dedicated profile grants access
-to your mailbox. Keep the profile, bearer token, optional password file, and `.env`
+to your mailbox. Keep the profile, optional password file, and `.env`
 private. Only use a profile dedicated to this application. Do not point
 `OUTLOOK_PROFILE` at your everyday browser profile: logout deletes that directory.
 
-The HTTP endpoint binds to loopback and requires a bearer token. Remote access
-requires a protected tunnel or reverse proxy and an appropriate access policy.
+The HTTP endpoint binds to loopback and has no application-level authentication.
+For remote access, use Tailscale Serve and restrict the Serve port in your tailnet
+policy. Anyone who can reach the endpoint can use its mailbox tools.
 The local control socket permits sign-in and profile deletion for your OS account.
 Startup, `npm run status`, and the read-only `mail_status` tool report whether
 the password file is configured and valid, including its path. They do not

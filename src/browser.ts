@@ -80,17 +80,17 @@ export async function launch(headless: boolean, display: Partial<Record<string, 
   if (headless || process.env.OUTLOOK_INTERACTIVE === "1") {
     await context.route("**/*", async route => {
       const request = route.request();
-      const origin = safeOrigin(request.url());
-      let frameOrigin = "null";
-      try {
-        frameOrigin = safeOrigin(request.frame().url());
-      } catch {
-        // Requests without a frame (for example from workers) keep the default.
+      if (request.resourceType() === "image") {
+        if (headless) return route.abort();
+        try {
+          if (outlookOrigins.has(safeOrigin(request.frame().url()))) return route.abort();
+        } catch {
+          // Requests without a frame keep the default.
+        }
       }
-      if ((request.resourceType() === "image" && (headless || outlookOrigins.has(frameOrigin))) ||
-          (headless && request.isNavigationRequest() && !outlookOrigins.has(origin) && !signInOrigins.has(origin))) {
-        await route.abort();
-        return;
+      if (headless && request.isNavigationRequest()) {
+        const origin = safeOrigin(request.url());
+        if (!outlookOrigins.has(origin) && !signInOrigins.has(origin)) return route.abort();
       }
       await route.continue();
     });

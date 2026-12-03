@@ -4,7 +4,7 @@ import { readFile, access } from "node:fs/promises";
 import { launchChromium } from "./chromium.mjs";
 import { Outlook } from "../dist/outlook.js";
 import { Calendar } from "../dist/calendar.js";
-import { MailboxService, calendarViewRequest, decodeId, encodeId, eventFrom, eventIdPattern, folderRequest, isServiceFormatError,
+import { MailboxService, calendarViewRequest, decodeId, encodeId, eventFrom, eventIdPattern, folderRequest, inboxFingerprintRequest, isServiceFormatError,
   mailFrom, mailIdPattern, parseCalendarView, parseFolder, parseInbox, parseSearch, timeZoneFrom, tokenExpiry, tokenFrom } from "../dist/owa-api.js";
 
 const b64 = value => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -59,7 +59,10 @@ test("folder listing asks for newest mail, Focused and Other, and maps rows", ()
     { message_id: encodeId("ow2.", "AAA111=="), sender: "Ada", subject: "Hi", received_at: "2026-12-03T01:41:00.000Z", has_attachments: true, snippet: "Hello there", unread: true },
     { message_id: encodeId("ow2.", "BBB222=="), sender: "bot@example.com", subject: "", received_at: null, has_attachments: false, snippet: "", unread: false },
   ]);
-  assert.deepEqual(parseInbox(body)[0], { sender: "Ada", subject: "Hi", received_at: "2026-12-03T01:41:00.000Z" });
+  assert.deepEqual(parseInbox(body), messages.map(({ sender, subject, received_at }) => ({ sender, subject, received_at })));
+  const fingerprint = inboxFingerprintRequest(20);
+  assert.deepEqual(fingerprint.ItemShape.AdditionalProperties.map(field => field.FieldURI), ["Subject", "From", "Sender", "DateTimeReceived"]);
+  assert.deepEqual({ ...fingerprint, ItemShape: request.ItemShape }, folderRequest("inbox", 20));
   for (const bad of [null, {}, answer([{ ResponseClass: "Error" }]), answer([success({ RootFolder: {} })])]) {
     assert.throws(() => parseFolder(bad), error => error.code === "UI_CHANGED" && isServiceFormatError(error));
   }

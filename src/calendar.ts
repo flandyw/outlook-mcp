@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BrowserContext, Page } from "playwright";
 import { mailbox, outlookOrigins, safeOrigin } from "./browser.js";
-import { formatBody, type BodyPart } from "./format.js";
+import { formatBody, prefixEnd, type BodyPart } from "./format.js";
 import { MailError, SessionLostError, errorInfo, waitForSurface, type Outlook } from "./outlook.js";
 import { isMicrosoftLogin } from "./reauth.js";
 import { calendarViewRequest, decodeId, eventFrom, eventIdPattern, eventItems, eventProperties, getItemsRequest,
@@ -150,7 +150,7 @@ function eachDate(start: string, end: string) {
 
 function clip(value: string, max: number) {
   const cleaned = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").replace(/\s+/g, " ").trim();
-  return Array.from(cleaned).slice(0, max).join("");
+  return cleaned.slice(0, prefixEnd(cleaned, max));
 }
 
 function settleTime(value: string, date: string, allDay: boolean) {

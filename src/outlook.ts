@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { launch, mailbox, outlookOrigins, profileDir, ProfileLockedError, safeOrigin, signInOrigins } from "./browser.js";
 import { credentialsSummary, inspectPasswordFile, isMicrosoftLogin, PasswordFileError, passwordSource, reauthenticate, resumeSignIn, SignInError } from "./reauth.js";
 import { formatBody, type BodyPart } from "./format.js";
-import { attachmentContent, attachmentRequest, decodeId, folderRequest, getItemsRequest, isServiceFormatError, listedAttachments,
+import { attachmentContent, attachmentRequest, decodeId, folderRequest, inboxFingerprintRequest, getItemsRequest, isServiceFormatError, listedAttachments,
   mailFrom, mailIdPattern, MailboxService, messageItems, messageProperties, parseFolder, parseInbox, parseSearch, searchRequest,
   serviceRequest, timeZoneFrom, tokenFrom, type OwaSession } from "./owa-api.js";
 import { z } from "zod";
@@ -715,8 +715,9 @@ export class Outlook {
   private async ensureMailbox(page: Page, force = false) {
     let blockedNavigation = false;
     const watch = (request: import("playwright").Request) => {
+      if (!request.isNavigationRequest()) return;
       const origin = safeOrigin(request.url());
-      if (request.isNavigationRequest() && request.frame() === page.mainFrame()
+      if (request.frame() === page.mainFrame()
           && !outlookOrigins.has(origin) && !signInOrigins.has(origin)) blockedNavigation = true;
     };
     const ignoreBlocked = (error: unknown) => {
@@ -907,10 +908,13 @@ export class Outlook {
   // Outlook can list one message twice (top results and all results). Identical rows that carry an
   // Outlook item key are the same message, so keep the first. Keyless look-alikes stay ambiguous.
   private hitsFrom(rows: Row[]) {
-    return rows.filter((row, position) => {
-      const same = rows.filter(other => other.fingerprint === row.fingerprint);
-      return same.length === 1 || (hasKey(row) && same[0] === rows[position]);
-    });
+    const first = new Map<string, Row>();
+    const duplicates = new Set<string>();
+    for (const row of rows) {
+      if (first.has(row.fingerprint)) duplicates.add(row.fingerprint);
+      else first.set(row.fingerprint, row);
+    }
+    return [...first.values()].filter(row => !duplicates.has(row.fingerprint) || hasKey(row));
   }
 
   /**
@@ -922,6 +926,7 @@ export class Outlook {
     if (!seeded.length) return { rows: seeded, scan_limit_reached: false };
     const collected: Row[] = [];
     const seen = new Map<string, number>();
+    let identifiable = 0;
     const add = (list: Row[]) => {
       // Keep every copy from this window so duplicate top/all-results rows still collapse later,
       // but don't count the same row again after the next scroll.
@@ -929,15 +934,18 @@ export class Outlook {
       for (const row of list) {
         const count = (counts.get(row.fingerprint) ?? 0) + 1;
         counts.set(row.fingerprint, count);
-        if (count > (seen.get(row.fingerprint) ?? 0)) collected.push(row);
+        if (count <= (seen.get(row.fingerprint) ?? 0)) continue;
+        collected.push(row);
+        if (count === 1) identifiable++;
+        else if (count === 2 && !hasKey(row)) identifiable--;
       }
       for (const [fingerprint, count] of counts) seen.set(fingerprint, Math.max(count, seen.get(fingerprint) ?? 0));
     };
-    await this.scrollList(page, "top", folder);
-    add(await this.extractRows(this.resultList(page, folder)));
+    const reset = await this.scrollList(page, "top", folder);
+    add(reset ? await this.extractRows(this.resultList(page, folder)) : seeded);
     let stuck = 0;
     let step = 0;
-    for (; step < mailScrollLimit && this.hitsFrom(collected).length < limit; step++) {
+    for (; step < mailScrollLimit && identifiable < limit; step++) {
       const moved = await this.scrollList(page, "next", folder);
       if (!moved) break;
       const before = collected.length;
@@ -990,7 +998,7 @@ export class Outlook {
       return this.listRendered("inbox", limit, false, signal)
         .then(({ messages }) => ({ messages: messages.map(({ sender, subject, received_at }) => ({ sender, subject, received_at })) }));
     }
-    return this.useMailbox(async mailbox => ({ messages: parseInbox(await mailbox.service("FindItem", folderRequest("inbox", limit), signal)) }));
+    return this.useMailbox(async mailbox => ({ messages: parseInbox(await mailbox.service("FindItem", inboxFingerprintRequest(limit), signal)) }));
   }
 
   get mailboxEnabled() {
@@ -1042,10 +1050,14 @@ export class Outlook {
     try { body = request.postData(); } catch {}
     const timeZone = timeZoneFrom(body, headers["x-owa-urlpostdata"]);
     if (timeZone) this.mailboxTimeZone = timeZone;
+    if (this.owaSession && headers.authorization === this.owaSession.authorization) {
+      this.tokensSeen++;
+      return;
+    }
     const token = tokenFrom(headers);
     if (!token) return;
     this.tokensSeen++;
-    if (token.authorization !== this.owaSession?.authorization) this.owaSession = { ...token, origin: url.origin, timeZone: this.mailboxTimeZone };
+    this.owaSession = { ...token, origin: url.origin, timeZone: this.mailboxTimeZone };
   }
 
   private mailboxSession(rejected?: OwaSession): Promise<OwaSession> {
@@ -1151,7 +1163,8 @@ export class Outlook {
           has_attachments: row.hasAttachments, snippet: row.preview.slice(0, 300), unread: row.unread ?? false };
       });
       this.pruneReferences();
-      const omitted = rows.filter(row => !hits.some(hit => hit.fingerprint === row.fingerprint)).length;
+      const matched = new Set(hits.map(row => row.fingerprint));
+      const omitted = rows.filter(row => !matched.has(row.fingerprint)).length;
       return { messages, scope: "rendered_search_results", ambiguous_results_omitted: omitted };
     }, signal);
   }

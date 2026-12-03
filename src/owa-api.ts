@@ -4,7 +4,7 @@
  * what Outlook Web sends and any answer that is not the expected shape is reported, never guessed at.
  */
 import { randomUUID } from "node:crypto";
-import { formatBody } from "./format.js";
+import { formatBody, prefixEnd } from "./format.js";
 import { MailError } from "./outlook.js";
 
 /** What a call needs: the tab's bearer token, its mailbox anchor, the Outlook origin and the mailbox time zone. */
@@ -150,7 +150,7 @@ export class MailboxService {
 const property = (FieldURI: string) => ({ __type: "PropertyUri:#Exchange", FieldURI });
 const itemId = (Id: string) => ({ __type: "ItemId:#Exchange", Id });
 const text = (value: unknown) => typeof value === "string" ? value : "";
-const clip = (value: string, max: number) => Array.from(value).slice(0, max).join("");
+const clip = (value: string, max: number) => value.slice(0, prefixEnd(value, max));
 const unexpected = () => serviceFailure("Outlook's mailbox service answered in an unexpected format.");
 
 /** An ISO time in UTC, or null when Outlook sent none or an unreadable one. */
@@ -192,8 +192,9 @@ function itemFailure(code: string | undefined, kind: "message" | "event" | "atta
 
 // --- Mail lists --------------------------------------------------------------------------------
 
+const fingerprintFields = ["Subject", "From", "Sender", "DateTimeReceived"];
 const summaryShape = { __type: "ItemResponseShape:#Exchange", BaseShape: "IdOnly", AdditionalProperties: [
-  property("Subject"), property("From"), property("Sender"), property("DateTimeReceived"), property("IsRead"),
+  ...fingerprintFields.map(property), property("IsRead"),
   property("HasAttachments"), property("Preview")] };
 
 /** FindItem for a well-known folder, newest received first; in the inbox, Focused and Other together. */
@@ -213,20 +214,32 @@ export function folderRequest(folder: string, limit: number, unreadOnly = false)
 export type MessageSummary = { message_id: string; sender: string; subject: string; received_at: string | null;
   has_attachments: boolean; snippet: string; unread: boolean };
 
+export function inboxFingerprintRequest(limit: number) {
+  return { ...folderRequest("inbox", limit), ItemShape: { ...summaryShape, AdditionalProperties: fingerprintFields.map(property) } };
+}
+
+function inboxRow(item: Item): InboxRow {
+  const from = (item.From as { Mailbox?: Mailbox } | undefined)?.Mailbox ?? (item.Sender as { Mailbox?: Mailbox } | undefined)?.Mailbox;
+  return { sender: mailboxName(from), subject: text(item.Subject), received_at: isoTime(item.DateTimeReceived) };
+}
+
 function summary(item: Item): MessageSummary | undefined {
   const id = text(item.ItemId?.Id);
   if (!id) return undefined;
-  const from = (item.From as { Mailbox?: Mailbox } | undefined)?.Mailbox ?? (item.Sender as { Mailbox?: Mailbox } | undefined)?.Mailbox;
-  return { message_id: encodeId("ow2.", id), sender: mailboxName(from), subject: text(item.Subject),
-    received_at: isoTime(item.DateTimeReceived), has_attachments: item.HasAttachments === true,
+  return { message_id: encodeId("ow2.", id), ...inboxRow(item), has_attachments: item.HasAttachments === true,
     snippet: clip(text(item.Preview).replace(/\s+/g, " ").trim(), 300), unread: item.IsRead === false };
 }
 
-export function parseFolder(body: unknown) {
+function folderItems(body: unknown) {
   const [message] = responseMessages(body);
   if (message?.ResponseClass !== "Success" || !Array.isArray(message.RootFolder?.Items)) throw unexpected();
-  return { messages: message.RootFolder.Items.flatMap(item => summary(item) ?? []),
+  return { items: message.RootFolder.Items,
     more: message.RootFolder.IncludesLastItemInRange === false };
+}
+
+export function parseFolder(body: unknown) {
+  const { items, more } = folderItems(body);
+  return { messages: items.flatMap(item => summary(item) ?? []), more };
 }
 
 /** Search across all mail folders (as Outlook Web does), newest first. */
@@ -262,7 +275,7 @@ export function parseSearch(body: unknown): MessageSummary[] {
 
 /** Rows for the mail fingerprint, with received_at normalised to UTC ISO. */
 export function parseInbox(body: unknown): InboxRow[] {
-  return parseFolder(body).messages.map(({ sender, subject, received_at }) => ({ sender, subject, received_at }));
+  return folderItems(body).items.flatMap(item => text(item.ItemId?.Id) ? [inboxRow(item)] : []);
 }
 
 // --- Reading mail ------------------------------------------------------------------------------

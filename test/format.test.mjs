@@ -27,4 +27,6 @@ test("formats parts as Markdown and neutralises active syntax", () => {
 test("truncates on code points", () => {
   const result = formatBody([{ kind: "paragraph", text: "😀".repeat(20) }], 5);
   assert.deepEqual(result, { body_markdown: "😀".repeat(5), truncated: true });
+  assert.deepEqual(formatBody([{ kind: "text", text: "a😀b" }], 3), { body_markdown: "a😀b", truncated: false });
+  assert.deepEqual(formatBody([{ kind: "text", text: "a😀b" }], 2), { body_markdown: "a😀", truncated: true });
 });
